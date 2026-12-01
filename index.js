@@ -2554,19 +2554,8 @@ async function mulaiBotWhatsApp() {
         sock.ev.on('connection.update', async (update) => {
             const { connection, lastDisconnect } = update;
 
-            let runPair = false;
-            if (connection === 'connecting') {
-                if (!sock.authState.creds.registered) {
-                    if (!sedangMenungguPairing) {
-                        if (dbConfig.nomor_wa_utama) runPair = true;
-                    }
-                }
-            }
-
-            if (runPair) {
-                sedangMenungguPairing = true;
-                setTimeout(() => mintaKodePairing(0), 2000);
-            }
+            // PATCH: Auto-pairing dinonaktifkan agar tidak spam kode saat reconnect.
+            // Gunakan perintah manual /login 628xxx di Telegram saat siap menautkan.
 
             if (connection === 'close') {
                 if (keepAliveInterval) { clearInterval(keepAliveInterval); keepAliveInterval = null; }
