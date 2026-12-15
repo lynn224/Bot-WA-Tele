@@ -108,6 +108,7 @@ const daftarPerintahBot = [
     { command: 'listjadwal', description: 'Lihat daftar pesan terjadwal' },
     { command: 'editjadwal', description: 'Edit jadwal (cth: /editjadwal 1 15:00 Teks)' },
     { command: 'bataljadwal', description: 'Batalkan jadwal (cth: /bataljadwal 1)' },
+    { command: 'smartcancel', description: 'Atur Smart Cancel on/off (global/personal)' },
     { command: 'online', description: 'Cek status online semua kontak' },
     { command: 'login', description: 'Tautkan/ganti nomor WA' },
     { command: 'restart', description: 'Restart server bot' }
@@ -171,6 +172,8 @@ let dbConfig = {
     blacklistKataKunci: [], 
     blacklistStatus: [],
     stealthMode: true,
+    smartCancelGlobal: true,
+    smartCancelPersonal: {},
     lidMap: {} 
 };
 
@@ -365,6 +368,8 @@ async function hubungkanDatabase() {
     if (config) {
         dbConfig = { ...dbConfig, ...config };
         if (!dbConfig.lidMap) dbConfig.lidMap = {};
+        if (dbConfig.smartCancelGlobal === undefined) dbConfig.smartCancelGlobal = true;
+        if (!dbConfig.smartCancelPersonal) dbConfig.smartCancelPersonal = {};
         delete dbConfig._id;
     }
     await inisialisasiTopikSistem();
@@ -379,7 +384,8 @@ async function hubungkanDatabase() {
         simpanPemetaanReply,
         ambilPemetaanReply,
         ambilInfoKontak,
-        kirimPesanTeksAman
+        kirimPesanTeksAman,
+        simpanKonfigurasiDB
     });
 }
 
@@ -983,11 +989,11 @@ tgBot.on('message', async (msg) => {
     };
 
     if (cmd === '/help') {
-        const help = `🛠️ *MENU COMMAND*\n\n*Penjadwalan Pesan*:\n/jadwal [waktu] [pesan] - Jadwalkan pesan (cth: \`10m\`, \`2j\`, \`14:30\`, \`besok 08:00\`)\n/listjadwal - Lihat daftar pesan terjadwal\n/editjadwal [no] [waktu] [pesan] - Edit jadwal\n/bataljadwal [no/semua] - Batalkan jadwal\n\n*Umum* (di 📌 Perintah Bot):\n/status - Diagnostik server & antrean\n/stealth [on/off] - Mode hantu\n/centangbiru - Ubah pesan target jadi centang biru\n/setmedia [MB] - Set batas media\n/mystatus - Laporan viewer status Anda\n/online - Status online semua kontak\n/restart - Restart bot\n/login [nomor] - Tautkan nomor WA\n\n*Kata Kunci*:\n/addkata, /listkata, /delkata, /blacklistkata, /unblacklistkata\n\n*Status WA*:\n/nostatus, /yesstatus\n\n*Topik Kontak*:\n/info - Detail & Status Online Real-time kontak\n/mute, /unmute, /hapustopik\n\n*Lainnya*:\n/hapussemuatopik konfirmasi - Hapus semua topik\n\n💬 Ketik langsung di topik untuk kirim pesan. Reply pesan untuk membalas spesifik, atau Edit pesan Telegram untuk mengedit pesan di WA.`;
+        const help = `🛠️ *MENU COMMAND*\n\n*Penjadwalan Pesan*:\n/jadwal [waktu] [pesan] - Jadwalkan pesan (cth: 10m, 14:30, 25/12/2026, tiap tgl 25, tiap bulan, tiap tahun 17/08)\`10m\`, \`2j\`, \`14:30\`, \`besok 08:00\`)\n/listjadwal - Lihat daftar pesan terjadwal\n/editjadwal [no] [waktu] [pesan] - Edit jadwal\n/bataljadwal [no/semua] - Batalkan jadwal\n/smartcancel [on/off/reset] - Atur auto-batal jadwal (personal/global)\n\n*Umum* (di 📌 Perintah Bot):\n/status - Diagnostik server & antrean\n/stealth [on/off] - Mode hantu\n/centangbiru - Ubah pesan target jadi centang biru\n/setmedia [MB] - Set batas media\n/mystatus - Laporan viewer status Anda\n/online - Status online semua kontak\n/restart - Restart bot\n/login [nomor] - Tautkan nomor WA\n\n*Kata Kunci*:\n/addkata, /listkata, /delkata, /blacklistkata, /unblacklistkata\n\n*Status WA*:\n/nostatus, /yesstatus\n\n*Topik Kontak*:\n/info - Detail & Status Online Real-time kontak\n/mute, /unmute, /hapustopik\n\n*Lainnya*:\n/hapussemuatopik konfirmasi - Hapus semua topik\n\n💬 Ketik langsung di topik untuk kirim pesan. Reply pesan untuk membalas spesifik, atau Edit pesan Telegram untuk mengedit pesan di WA.`;
         return balasPerintah(help, { parse_mode: 'Markdown' });
     }
 
-    if (cmd === '/jadwal' || cmd === '/listjadwal' || cmd === '/editjadwal' || cmd === '/bataljadwal') {
+    if (cmd === '/jadwal' || cmd === '/listjadwal' || cmd === '/editjadwal' || cmd === '/bataljadwal' || cmd === '/smartcancel') {
         await schedulerEngine.tanganiPerintah(cmd, teks, msg, targetJid, threadId, balasPerintah);
         return;
     }
