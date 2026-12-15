@@ -57,7 +57,7 @@ const tgBot = new TelegramBot(TG_TOKEN, {
 });
 tgBot.on('polling_error', (err) => console.error('[TG POLLING]', err.message));
 
-tgBot.setMyCommands([
+const daftarPerintahBot = [
     { command: 'help', description: 'Daftar perintah' },
     { command: 'status', description: 'Cek RAM, antrean & koneksi' },
     { command: 'stealth', description: 'Aktif/nonaktifkan mode stealth (on/off)' },
@@ -69,7 +69,13 @@ tgBot.setMyCommands([
     { command: 'unmute', description: 'Bunyikan topik ini' },
     { command: 'login', description: 'Tautkan/ganti nomor WA' },
     { command: 'restart', description: 'Restart server bot' }
-]).catch(() => {});
+];
+async function daftarkanMenuPerintah() {
+    try { await tgBot.setMyCommands(daftarPerintahBot); } catch (e) {}
+    try { await tgBot.setMyCommands(daftarPerintahBot, { scope: { type: 'all_group_chats' } }); } catch (e) {}
+    try { await tgBot.setMyCommands(daftarPerintahBot, { scope: { type: 'chat', chat_id: TG_GROUP_ID } }); } catch (e) {}
+}
+setTimeout(daftarkanMenuPerintah, 6000);
 
 // CACHE BERBATAS
 const cacheAntiSpam = new NodeCache({ stdTTL: 3600, maxKeys: 2000, checkperiod: 600 });
@@ -878,7 +884,7 @@ const DURASI_AUTO_HAPUS_PERINTAH = 5 * 60 * 1000;
 
 tgBot.on('message', async (msg) => {
     if (msg.chat.id.toString() !== TG_GROUP_ID) return;
-    if (msg.from.is_bot) return;
+    if (msg.from && msg.from.is_bot && msg.from.username !== 'GroupAnonymousBot') return;
 
     const threadId = msg.message_thread_id;
     let targetJid = undefined;
@@ -896,6 +902,7 @@ tgBot.on('message', async (msg) => {
     const args = teks.split(' ');
     let cmd = args[0].split('@')[0];
     cmd = cmd.toLowerCase();
+    if (cmd.startsWith('/')) console.log('[CMD DITERIMA]', cmd, '| from:', msg.from ? msg.from.username : 'unknown');
 
     const userMsgId = msg.message_id;
     const jadwalkanHapusPerintah = (idBalasan) => {
