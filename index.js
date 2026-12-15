@@ -1,5 +1,12 @@
-process.on('uncaughtException', (err) => console.error('[ANTI-CRASH] Uncaught Exception:', err.message, err.stack));
-process.on('unhandledRejection', (err) => console.error('[ANTI-CRASH] Unhandled Rejection:', err));
+require('dns').setDefaultResultOrder('ipv4first');
+function sanitasiLog(str) {
+    if (!str) return '';
+    const tok = process.env.TG_TOKEN;
+    if (tok) return String(str).split(tok).join('[HIDDEN_TOKEN]');
+    return String(str);
+}
+process.on('uncaughtException', (err) => console.error('[ANTI-CRASH] Uncaught Exception:', sanitasiLog(err.message), sanitasiLog(err.stack)));
+process.on('unhandledRejection', (err) => console.error('[ANTI-CRASH] Unhandled Rejection:', sanitasiLog(err && err.stack ? err.stack : err)));
 
 const {
     default: makeWASocket,
@@ -22,6 +29,36 @@ const path = require('path');
 // MEMANGGIL MODUL MANDIRI
 const { inisialisasiMTProto, uploadBesarMTProto, putuskanMTProto } = require('./mtprotoUploader');
 const stealthEngine = require('./stealth');
+const schedulerEngine = require('./scheduler');
+
+function isSameContactJid(jidA, jidB) {
+    if (!jidA || !jidB) return false;
+    if (jidA === jidB) return true;
+    const pnA = dbConfig.lidMap[jidA] ? dbConfig.lidMap[jidA] : jidA;
+    const pnB = dbConfig.lidMap[jidB] ? dbConfig.lidMap[jidB] : jidB;
+    return pnA === pnB;
+}
+
+function unwrapMessageContent(msg) {
+    let cur = msg;
+    for (let i = 0; i < 6; i++) {
+        if (!cur) break;
+        if (cur.ephemeralMessage && cur.ephemeralMessage.message) {
+            cur = cur.ephemeralMessage.message;
+        } else if (cur.documentWithCaptionMessage && cur.documentWithCaptionMessage.message) {
+            cur = cur.documentWithCaptionMessage.message;
+        } else if (cur.viewOnceMessage && cur.viewOnceMessage.message) {
+            cur = cur.viewOnceMessage.message;
+        } else if (cur.viewOnceMessageV2 && cur.viewOnceMessageV2.message) {
+            cur = cur.viewOnceMessageV2.message;
+        } else if (cur.viewOnceMessageV2Extension && cur.viewOnceMessageV2Extension.message) {
+            cur = cur.viewOnceMessageV2Extension.message;
+        } else {
+            break;
+        }
+    }
+    return cur;
+}
 
 // =========================================================================
 // KONFIGURASI LINGKUNGAN
@@ -67,12 +104,19 @@ const daftarPerintahBot = [
     { command: 'info', description: 'Detail & Status Online Real-time kontak' },
     { command: 'mute', description: 'Bisukan topik ini' },
     { command: 'unmute', description: 'Bunyikan topik ini' },
+    { command: 'jadwal', description: 'Jadwalkan pesan WA (cth: /jadwal 10m Halo)' },
+    { command: 'listjadwal', description: 'Lihat daftar pesan terjadwal' },
+    { command: 'editjadwal', description: 'Edit jadwal (cth: /editjadwal 1 15:00 Teks)' },
+    { command: 'bataljadwal', description: 'Batalkan jadwal (cth: /bataljadwal 1)' },
+    { command: 'online', description: 'Cek status online semua kontak' },
     { command: 'login', description: 'Tautkan/ganti nomor WA' },
     { command: 'restart', description: 'Restart server bot' }
 ];
 async function daftarkanMenuPerintah() {
     try { await tgBot.setMyCommands(daftarPerintahBot); } catch (e) {}
+    await delay(600);
     try { await tgBot.setMyCommands(daftarPerintahBot, { scope: { type: 'all_group_chats' } }); } catch (e) {}
+    await delay(600);
     try { await tgBot.setMyCommands(daftarPerintahBot, { scope: { type: 'chat', chat_id: TG_GROUP_ID } }); } catch (e) {}
 }
 setTimeout(daftarkanMenuPerintah, 6000);
@@ -172,6 +216,8 @@ async function safeTG(apiCall, fallbackPlainCall = null) {
                 const wait = parseInt(waitStr, 10);
                 console.log(`[TG RATE LIMIT] Menunggu ${wait + 1} detik...`);
                 await delay((wait + 1) * 1000);
+            } else if (msgErr.includes('message is not modified')) {
+                return 'NOT_MODIFIED';
             } else if (msgErr.includes("can't parse entities")) {
                 if (fallbackPlainCall) {
                     try { return await fallbackPlainCall(); } catch (e2) { return null; }
@@ -323,6 +369,18 @@ async function hubungkanDatabase() {
     }
     await inisialisasiTopikSistem();
     await inisialisasiMTProto(configCollection, TG_API_ID, TG_API_HASH, TG_TOKEN);
+    await schedulerEngine.inisialisasiScheduler(db, {
+        getSock: () => globalSock,
+        dbConfig,
+        getZonaWaktu: () => ZONA_WAKTU,
+        TG_GROUP_ID,
+        stealthEngine,
+        simpanPemetaanSent,
+        simpanPemetaanReply,
+        ambilPemetaanReply,
+        ambilInfoKontak,
+        kirimPesanTeksAman
+    });
 }
 
 let timerSimpanConfig = null;
@@ -447,7 +505,7 @@ async function pulihkanTugasTertunda() {
     }
 }
 
-const cacheAuthKeys = new NodeCache({ stdTTL: 3600, maxKeys: 3000, checkperiod: 600 });
+const cacheAuthKeys = new NodeCache({ stdTTL: 3600, maxKeys: 3000, checkperiod: 600, useClones: false });
 
 async function useMongoDBAuthState() {
     let creds;
@@ -890,8 +948,9 @@ tgBot.on('message', async (msg) => {
     let targetJid = undefined;
     for (const key of Object.keys(dbConfig.topik)) {
         if (dbConfig.topik[key] === threadId) {
-            targetJid = key;
-            break;
+            if (!targetJid || key.endsWith('@s.whatsapp.net')) {
+                targetJid = key;
+            }
         }
     }
 
@@ -924,8 +983,13 @@ tgBot.on('message', async (msg) => {
     };
 
     if (cmd === '/help') {
-        const help = `🛠️ *MENU COMMAND*\n\n*Umum* (di 📌 Perintah Bot):\n/status - Diagnostik server & antrean\n/stealth [on/off] - Mode hantu\n/centangbiru - Ubah pesan target jadi centang biru\n/setmedia [MB] - Set batas media\n/mystatus - Laporan viewer status Anda\n/online - Status online semua kontak\n/restart - Restart bot\n/login [nomor] - Tautkan nomor WA\n\n*Kata Kunci*:\n/addkata, /listkata, /delkata, /blacklistkata, /unblacklistkata\n\n*Status WA*:\n/nostatus, /yesstatus\n\n*Topik Kontak*:\n/info - Detail & Status Online Real-time kontak\n/mute, /unmute, /hapustopik\n\n*Lainnya*:\n/hapussemuatopik konfirmasi - Hapus semua topik\n\n💬 Ketik langsung di topik untuk kirim pesan. Pakai Reply Telegram untuk membalas pesan spesifik.`;
+        const help = `🛠️ *MENU COMMAND*\n\n*Penjadwalan Pesan*:\n/jadwal [waktu] [pesan] - Jadwalkan pesan (cth: \`10m\`, \`2j\`, \`14:30\`, \`besok 08:00\`)\n/listjadwal - Lihat daftar pesan terjadwal\n/editjadwal [no] [waktu] [pesan] - Edit jadwal\n/bataljadwal [no/semua] - Batalkan jadwal\n\n*Umum* (di 📌 Perintah Bot):\n/status - Diagnostik server & antrean\n/stealth [on/off] - Mode hantu\n/centangbiru - Ubah pesan target jadi centang biru\n/setmedia [MB] - Set batas media\n/mystatus - Laporan viewer status Anda\n/online - Status online semua kontak\n/restart - Restart bot\n/login [nomor] - Tautkan nomor WA\n\n*Kata Kunci*:\n/addkata, /listkata, /delkata, /blacklistkata, /unblacklistkata\n\n*Status WA*:\n/nostatus, /yesstatus\n\n*Topik Kontak*:\n/info - Detail & Status Online Real-time kontak\n/mute, /unmute, /hapustopik\n\n*Lainnya*:\n/hapussemuatopik konfirmasi - Hapus semua topik\n\n💬 Ketik langsung di topik untuk kirim pesan. Reply pesan untuk membalas spesifik, atau Edit pesan Telegram untuk mengedit pesan di WA.`;
         return balasPerintah(help, { parse_mode: 'Markdown' });
+    }
+
+    if (cmd === '/jadwal' || cmd === '/listjadwal' || cmd === '/editjadwal' || cmd === '/bataljadwal') {
+        await schedulerEngine.tanganiPerintah(cmd, teks, msg, targetJid, threadId, balasPerintah);
+        return;
     }
 
     if (cmd === '/mystatus') {
@@ -1232,6 +1296,7 @@ tgBot.on('message', async (msg) => {
         if (keepAliveInterval) { clearInterval(keepAliveInterval); keepAliveInterval = null; }
         if (timerSinkronRiwayat) { clearTimeout(timerSinkronRiwayat); timerSinkronRiwayat = null; }
         stealthEngine.hentikanBeaconJittering();
+        schedulerEngine.hentikanScheduler();
         try { if (globalSock) globalSock.end(undefined); } catch (e) {}
         try { await putuskanMTProto(); } catch (e) {}
         try { await mongoClient.close(); } catch (e) {}
@@ -1285,6 +1350,28 @@ tgBot.on('message', async (msg) => {
         }
     }
 
+    // ---- BALAS STATUS WA DARI TOPIK STATUS WA ----
+    if (!targetJid && threadId && threadId === dbConfig.sysTopics.statusWA && msg.reply_to_message && globalSock && !teks.startsWith('/') && teks.trim() !== '') {
+        try {
+            const targetStatus = await ambilPemetaanReply(msg.reply_to_message.message_id);
+            if (targetStatus && targetStatus.waJid === 'status@broadcast' && targetStatus.waMsg && targetStatus.waMsg.key && targetStatus.waMsg.key.participant) {
+                const pembuatStatusJid = targetStatus.waMsg.key.participant;
+                await stealthEngine.tembakOfflineJIT(globalSock, dbConfig);
+                const sentStatusReply = await globalSock.sendMessage(pembuatStatusJid, { text: teks, linkPreview: false }, { quoted: targetStatus.waMsg });
+                await stealthEngine.tembakOfflineJIT(globalSock, dbConfig);
+                if (sentStatusReply && sentStatusReply.key && sentStatusReply.key.id) {
+                    await simpanPemetaanSent(sentStatusReply.key.id, msg.message_id, threadId);
+                    await simpanPemetaanReply(msg.message_id, { waJid: pembuatStatusJid, waMsg: sentStatusReply });
+                }
+                await setTGReaksi(msg.message_id, '✅');
+                return;
+            }
+        } catch (e) {
+            await kirimPesanTeksAman(TG_GROUP_ID, `❌ Gagal membalas status: ${e.message}`, { message_thread_id: threadId });
+            return;
+        }
+    }
+
     // ---- BALAS KE WA (teks & media) DARI TELEGRAM ----
     if (targetJid) {
         if (globalSock) {
@@ -1333,8 +1420,8 @@ tgBot.on('message', async (msg) => {
                     let opsiKirim;
                     if (msg.reply_to_message) {
                         const target = await ambilPemetaanReply(msg.reply_to_message.message_id);
-                        if (target) {
-                            if (target.waJid === targetJid) {
+                        if (target && target.waMsg) {
+                            if (isSameContactJid(target.waJid, targetJid)) {
                                 opsiKirim = { quoted: target.waMsg };
                             }
                         }
@@ -1377,9 +1464,11 @@ tgBot.on('edited_message', async (msg) => {
     if (!target.waMsg.key) return;
 
     try {
+        const jidTujuanEdit = target.waMsg.key.remoteJid ? target.waMsg.key.remoteJid : target.waJid;
         await stealthEngine.tembakOfflineJIT(globalSock, dbConfig);
-        await globalSock.sendMessage(target.waJid, { text: teksBaru, edit: target.waMsg.key });
+        await globalSock.sendMessage(jidTujuanEdit, { text: teksBaru, edit: target.waMsg.key });
         await stealthEngine.tembakOfflineJIT(globalSock, dbConfig);
+        await simpanPemetaanReply(msg.message_id, { waJid: jidTujuanEdit, waMsg: target.waMsg });
         await setTGReaksi(msg.message_id, '✍️');
     } catch (e) {
         console.error('[EDIT KE WA ERROR]', e.message);
@@ -2267,17 +2356,7 @@ async function eksekusiJalurVIP(infoPesan, pushName, isHistory, isFromMe = false
 
 async function prosesStatusBroadcast(infoPesan) {
     const isMyOwn = infoPesan.key.fromMe;
-    let statusMsg = infoPesan.message;
-    if (statusMsg) {
-        if (statusMsg.ephemeralMessage) statusMsg = statusMsg.ephemeralMessage.message;
-    }
-    if (statusMsg) {
-        if (statusMsg.documentWithCaptionMessage) statusMsg = statusMsg.documentWithCaptionMessage.message;
-    }
-    if (statusMsg) {
-        if (statusMsg.viewOnceMessage) statusMsg = statusMsg.viewOnceMessage.message;
-        else if (statusMsg.viewOnceMessageV2) statusMsg = statusMsg.viewOnceMessageV2.message;
-    }
+    const statusMsg = unwrapMessageContent(infoPesan.message);
     if (!statusMsg) return;
 
     const infoPembuat = isMyOwn ? { nama: 'ANDA SENDIRI' } : ambilInfoKontak(infoPesan.key.participant, infoPesan.pushName);
@@ -2286,11 +2365,13 @@ async function prosesStatusBroadcast(infoPesan) {
     if (!teksKonten) teksKonten = statusMsg.extendedTextMessage?.text;
     if (!teksKonten) teksKonten = statusMsg.imageMessage?.caption;
     if (!teksKonten) teksKonten = statusMsg.videoMessage?.caption;
+    if (!teksKonten) teksKonten = statusMsg.ptvMessage?.caption;
     if (!teksKonten) teksKonten = statusMsg.documentMessage?.caption;
     if (!teksKonten) teksKonten = '';
 
     let pesanMedia = statusMsg.imageMessage;
     if (!pesanMedia) pesanMedia = statusMsg.videoMessage;
+    if (!pesanMedia) pesanMedia = statusMsg.ptvMessage;
     if (!pesanMedia) pesanMedia = statusMsg.audioMessage;
     if (!pesanMedia) pesanMedia = statusMsg.documentMessage;
 
@@ -2970,20 +3051,22 @@ async function mulaiBotWhatsApp() {
                 
                 let isMyStatusUpdate = false;
                 if (update.key.remoteJid === 'status@broadcast') {
-                    if (update.update.status === 4) isMyStatusUpdate = true;
+                    if (update.update.status >= 4) isMyStatusUpdate = true;
                 }
 
                 if (isMyStatusUpdate) {
-                    const info = ambilInfoKontak(update.key.participant, null);
+                    const viewerRaw = update.key.participant;
+                    const viewerCanon = (viewerRaw && dbConfig.lidMap[viewerRaw]) ? dbConfig.lidMap[viewerRaw] : viewerRaw;
+                    const info = ambilInfoKontak(viewerCanon, null);
                     const statMem = statusMemory.get(update.key.id);
                     
                     let doSend = false;
-                    if (statMem) {
-                        if (!statMem.viewers.includes(update.key.participant)) doSend = true;
+                    if (statMem && viewerCanon) {
+                        if (!statMem.viewers.includes(viewerCanon)) doSend = true;
                     }
 
                     if (doSend) {
-                        statMem.viewers.push(update.key.participant);
+                        statMem.viewers.push(viewerCanon);
                         statusMemory.set(update.key.id, statMem);
                         
                         let totalAllowed = 0;
@@ -3099,6 +3182,7 @@ async function mulaiBotWhatsApp() {
                     continue;
                 }
 
+                await schedulerEngine.cekSmartCancel(jid);
                 await distribusiPesanMasuk(infoPesan, pushName, false, false);
             }
         });
@@ -3139,6 +3223,7 @@ process.on('SIGTERM', async () => {
     if (keepAliveInterval) clearInterval(keepAliveInterval);
     if (timerSinkronRiwayat) clearTimeout(timerSinkronRiwayat);
     stealthEngine.hentikanBeaconJittering();
+    schedulerEngine.hentikanScheduler();
     if (globalSock) globalSock.end();
     await putuskanMTProto();
     await mongoClient.close();
