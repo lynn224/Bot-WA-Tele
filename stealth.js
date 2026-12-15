@@ -72,6 +72,9 @@ function terapkanStealthFirewall(sock, dbConfig) {
                             finalCegat = true; 
                         }
                     }
+                    if (attrs.type === 'retry') {
+                        finalCegat = false;
+                    }
                 } else {
                     finalCegat = true; 
                 }

@@ -112,4 +112,11 @@ async function uploadBesarMTProto(filePath, namaFile, mimeType, caption, targetG
     return { message_id: sentMsg.id };
 }
 
-module.exports = { inisialisasiMTProto, uploadBesarMTProto };
+async function putuskanMTProto() {
+    if (mtprotoClient) {
+        try { await mtprotoClient.disconnect(); } catch (e) {}
+        isConnected = false;
+    }
+}
+
+module.exports = { inisialisasiMTProto, uploadBesarMTProto, putuskanMTProto };

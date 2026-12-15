@@ -20,7 +20,7 @@ const os = require('os');
 const path = require('path');
 
 // MEMANGGIL MODUL MANDIRI
-const { inisialisasiMTProto, uploadBesarMTProto } = require('./mtprotoUploader');
+const { inisialisasiMTProto, uploadBesarMTProto, putuskanMTProto } = require('./mtprotoUploader');
 const stealthEngine = require('./stealth');
 
 // =========================================================================
@@ -53,7 +53,7 @@ const HISTORY_BATCH_SIZE = 30;
 const BATAS_JALUR_BERAT_BYTES = 15 * 1024 * 1024; 
 
 const tgBot = new TelegramBot(TG_TOKEN, {
-    polling: { params: { allowed_updates: JSON.stringify(['message', 'message_reaction']) } }
+    polling: { params: { allowed_updates: JSON.stringify(['message', 'edited_message', 'message_reaction']) } }
 });
 tgBot.on('polling_error', (err) => console.error('[TG POLLING]', err.message));
 
@@ -69,7 +69,7 @@ tgBot.setMyCommands([
     { command: 'unmute', description: 'Bunyikan topik ini' },
     { command: 'login', description: 'Tautkan/ganti nomor WA' },
     { command: 'restart', description: 'Restart server bot' }
-]);
+]).catch(() => {});
 
 // CACHE BERBATAS
 const cacheAntiSpam = new NodeCache({ stdTTL: 3600, maxKeys: 2000, checkperiod: 600 });
@@ -319,20 +319,28 @@ async function hubungkanDatabase() {
     await inisialisasiMTProto(configCollection, TG_API_ID, TG_API_HASH, TG_TOKEN);
 }
 
+let timerSimpanConfig = null;
 async function simpanKonfigurasiDB() {
-    try {
-        await configCollection.updateOne({ _id: 'global_settings' }, { $set: dbConfig }, { upsert: true });
-    } catch (e) {
-        console.error('[DB SAVE ERROR]', e.message);
-    }
+    if (timerSimpanConfig) clearTimeout(timerSimpanConfig);
+    timerSimpanConfig = setTimeout(async () => {
+        try {
+            if (configCollection) {
+                await configCollection.updateOne({ _id: 'global_settings' }, { $set: dbConfig }, { upsert: true });
+            }
+        } catch (e) {
+            console.error('[DB SAVE ERROR]', e.message);
+        }
+    }, 2500);
 }
 
 async function simpanPemetaanReply(tgMsgId, data) {
     cacheTgMsgToWaMemori.set(tgMsgId, data);
+    if (!replyMapCollection) return;
     try {
+        const serialized = JSON.parse(JSON.stringify(data, BufferJSON.replacer));
         await replyMapCollection.updateOne(
             { _id: tgMsgId },
-            { $set: { ...data, createdAt: new Date() } },
+            { $set: { payload: serialized, waJid: data.waJid, createdAt: new Date() } },
             { upsert: true }
         );
     } catch (e) {}
@@ -341,11 +349,45 @@ async function simpanPemetaanReply(tgMsgId, data) {
 async function ambilPemetaanReply(tgMsgId) {
     const dariMemori = cacheTgMsgToWaMemori.get(tgMsgId);
     if (dariMemori) return dariMemori;
+    if (!replyMapCollection) return null;
     try {
         const doc = await replyMapCollection.findOne({ _id: tgMsgId });
         if (!doc) return null;
-        const data = { waJid: doc.waJid, waMsg: doc.waMsg };
+        let data = null;
+        if (doc.payload) {
+            data = JSON.parse(JSON.stringify(doc.payload), BufferJSON.reviver);
+        } else {
+            data = { waJid: doc.waJid, waMsg: doc.waMsg };
+        }
         cacheTgMsgToWaMemori.set(tgMsgId, data); 
+        return data;
+    } catch (e) {
+        return null;
+    }
+}
+
+async function simpanPemetaanSent(waMsgId, tgMsgId, threadId) {
+    const data = { tgMsgId, threadId };
+    msgMapCache.set(waMsgId, data);
+    if (!replyMapCollection) return;
+    try {
+        await replyMapCollection.updateOne(
+            { _id: 'wa_' + waMsgId },
+            { $set: { tgMsgId, threadId, createdAt: new Date() } },
+            { upsert: true }
+        );
+    } catch (e) {}
+}
+
+async function ambilPemetaanSent(waMsgId) {
+    const dariMemori = msgMapCache.get(waMsgId);
+    if (dariMemori) return dariMemori;
+    if (!replyMapCollection) return null;
+    try {
+        const doc = await replyMapCollection.findOne({ _id: 'wa_' + waMsgId });
+        if (!doc) return null;
+        const data = { tgMsgId: doc.tgMsgId, threadId: doc.threadId };
+        msgMapCache.set(waMsgId, data);
         return data;
     } catch (e) {
         return null;
@@ -399,6 +441,8 @@ async function pulihkanTugasTertunda() {
     }
 }
 
+const cacheAuthKeys = new NodeCache({ stdTTL: 3600, maxKeys: 3000, checkperiod: 600 });
+
 async function useMongoDBAuthState() {
     let creds;
     const doc = await authCollection.findOne({ _id: 'creds' });
@@ -411,23 +455,57 @@ async function useMongoDBAuthState() {
             keys: {
                 get: async (type, ids) => {
                     const data = {};
-                    await Promise.all(ids.map(async (id) => {
-                        const rec = await authCollection.findOne({ _id: `${type}-${id}` });
-                        if (rec) data[id] = JSON.parse(JSON.stringify(rec.data), BufferJSON.reviver);
-                    }));
+                    const missingIds = [];
+                    for (const id of ids) {
+                        const cacheKey = `${type}-${id}`;
+                        const cached = cacheAuthKeys.get(cacheKey);
+                        if (cached !== undefined) {
+                            if (cached !== null) data[id] = cached;
+                        } else {
+                            missingIds.push(id);
+                        }
+                    }
+                    if (missingIds.length > 0) {
+                        const dbKeys = missingIds.map((id) => `${type}-${id}`);
+                        const recs = await authCollection.find({ _id: { $in: dbKeys } }).toArray();
+                        const foundMap = {};
+                        for (const rec of recs) {
+                            const val = JSON.parse(JSON.stringify(rec.data), BufferJSON.reviver);
+                            foundMap[rec._id] = val;
+                            cacheAuthKeys.set(rec._id, val);
+                        }
+                        for (const id of missingIds) {
+                            const k = `${type}-${id}`;
+                            if (foundMap[k]) data[id] = foundMap[k];
+                            else cacheAuthKeys.set(k, null);
+                        }
+                    }
                     return data;
                 },
                 set: async (data) => {
-                    const tasks = [];
+                    const ops = [];
                     for (const category in data) {
                         for (const id in data[category]) {
                             const value = data[category][id];
                             const _id = `${category}-${id}`;
-                            if (value) tasks.push(authCollection.updateOne({ _id }, { $set: { data: JSON.parse(JSON.stringify(value, BufferJSON.replacer)) } }, { upsert: true }));
-                            else tasks.push(authCollection.deleteOne({ _id }));
+                            if (value) {
+                                cacheAuthKeys.set(_id, value);
+                                ops.push({
+                                    updateOne: {
+                                        filter: { _id },
+                                        update: { $set: { data: JSON.parse(JSON.stringify(value, BufferJSON.replacer)) } },
+                                        upsert: true
+                                    }
+                                });
+                            } else {
+                                cacheAuthKeys.set(_id, null);
+                                ops.push({ deleteOne: { filter: { _id } } });
+                            }
                         }
                     }
-                    await Promise.all(tasks);
+                    if (ops.length > 0) {
+                        await authCollection.bulkWrite(ops, { ordered: false });
+                    }
                 }
             }
         },
@@ -610,6 +688,24 @@ async function inisialisasiTopikSistem() {
 
 async function pastikanTopik(jid, pushName) {
     if (dbConfig.topik[jid]) return dbConfig.topik[jid];
+    if (jid.includes('@lid')) {
+        const pn = dbConfig.lidMap[jid];
+        if (pn) {
+            if (dbConfig.topik[pn]) {
+                dbConfig.topik[jid] = dbConfig.topik[pn];
+                return dbConfig.topik[pn];
+            }
+        }
+    } else if (jid.endsWith('@s.whatsapp.net')) {
+        for (const [lidKey, pnVal] of Object.entries(dbConfig.lidMap)) {
+            if (pnVal === jid) {
+                if (dbConfig.topik[lidKey]) {
+                    dbConfig.topik[jid] = dbConfig.topik[lidKey];
+                    return dbConfig.topik[lidKey];
+                }
+            }
+        }
+    }
 
     if (kunciPembuatanTopik[jid]) {
         return await kunciPembuatanTopik[jid];
@@ -724,6 +820,7 @@ async function renameTopikJikaPerlu(jid, namaBaru, isGrup) {
 // =========================================================================
 // STATUS COMMAND CENTER
 // =========================================================================
+let lastPinnedText = '';
 async function perbaruiStatusTelegram(statusBaru, paksa = false) {
     let diamSaja = false;
     if (!paksa) {
@@ -747,9 +844,14 @@ async function perbaruiStatusTelegram(statusBaru, paksa = false) {
     let teksStatus = `🖥️ *COMMAND CENTER*\n\n📱 Koneksi WA: *${statusBaru}*\n🕶️ Mode Stealth: *${statusStealth}*\n📁 Batas Media: ${dbConfig.maxMediaMB} MB\n📦 Antrean: ${antreanMediaRingan.length} ringan | ${antreanMediaBerat.length} berat | ${antreanStatus.length} story`;
     if (sedangSinkronisasi) teksStatus += `\n⏳ Sinkronisasi riwayat berjalan...`;
 
+    if (dbConfig.pinned_status_msg_id) {
+        if (teksStatus === lastPinnedText) return;
+    }
+
     try {
         if (dbConfig.pinned_status_msg_id) {
             const editRes = await editPesanTeksAman(teksStatus, { chat_id: TG_GROUP_ID, message_id: dbConfig.pinned_status_msg_id, parse_mode: 'Markdown' });
+            if (editRes) lastPinnedText = teksStatus;
             if (!editRes) {
                 dbConfig.pinned_status_msg_id = null; 
                 await simpanKonfigurasiDB();
@@ -1096,9 +1198,16 @@ tgBot.on('message', async (msg) => {
         let nomor = args[1];
         if (!nomor) return balasPerintah(`⚠️ Format: \`/login 628123456789\``, { parse_mode: 'Markdown' });
         nomor = nomor.replace(/[^0-9]/g, '');
+        if (nomor.startsWith('0')) nomor = '62' + nomor.slice(1);
         if (!nomor) return balasPerintah(`⚠️ Format: \`/login 628123456789\``, { parse_mode: 'Markdown' });
         if (!globalSock) return balasPerintah(`⚠️ Socket belum siap.`);
         if (globalSock.authState.creds.registered) return balasPerintah(`✅ Sudah login.`);
+        if (global.terakhirLoginManual) {
+            if (Date.now() - global.terakhirLoginManual < 60000) {
+                return balasPerintah(`⏳ Tunggu 1 menit sebelum meminta kode pairing lagi.`);
+            }
+        }
+        global.terakhirLoginManual = Date.now();
 
         dbConfig.nomor_wa_utama = nomor; await simpanKonfigurasiDB();
         try {
@@ -1117,6 +1226,7 @@ tgBot.on('message', async (msg) => {
         if (timerSinkronRiwayat) { clearTimeout(timerSinkronRiwayat); timerSinkronRiwayat = null; }
         stealthEngine.hentikanBeaconJittering();
         try { if (globalSock) globalSock.end(undefined); } catch (e) {}
+        try { await putuskanMTProto(); } catch (e) {}
         try { await mongoClient.close(); } catch (e) {}
         await delay(1000); process.exit(0);
     }
@@ -1226,7 +1336,14 @@ tgBot.on('message', async (msg) => {
                     await stealthEngine.tembakOfflineJIT(globalSock, dbConfig);
                     
                     const sent = await globalSock.sendMessage(targetJid, msgOptions, opsiKirim);
-                    msgMapCache.set(sent.key.id, { tgMsgId: msg.message_id, threadId: threadId });
+                    if (sent) {
+                        if (sent.key) {
+                            if (sent.key.id) {
+                                await simpanPemetaanSent(sent.key.id, msg.message_id, threadId);
+                                await simpanPemetaanReply(msg.message_id, { waJid: targetJid, waMsg: sent });
+                            }
+                        }
+                    }
 
                     await stealthEngine.tembakOfflineJIT(globalSock, dbConfig);
                 } catch (e) {
@@ -1234,6 +1351,31 @@ tgBot.on('message', async (msg) => {
                 }
             }
         }
+    }
+});
+
+tgBot.on('edited_message', async (msg) => {
+    if (msg.chat.id.toString() !== TG_GROUP_ID) return;
+    if (msg.from.is_bot) return;
+    if (!globalSock) return;
+
+    let teksBaru = msg.text;
+    if (!teksBaru) teksBaru = msg.caption;
+    if (!teksBaru) return;
+    if (teksBaru.startsWith('/')) return;
+
+    const target = await ambilPemetaanReply(msg.message_id);
+    if (!target) return;
+    if (!target.waMsg) return;
+    if (!target.waMsg.key) return;
+
+    try {
+        await stealthEngine.tembakOfflineJIT(globalSock, dbConfig);
+        await globalSock.sendMessage(target.waJid, { text: teksBaru, edit: target.waMsg.key });
+        await stealthEngine.tembakOfflineJIT(globalSock, dbConfig);
+        await setTGReaksi(msg.message_id, '✍️');
+    } catch (e) {
+        console.error('[EDIT KE WA ERROR]', e.message);
     }
 });
 
@@ -1663,6 +1805,38 @@ async function kirimPlaceholderMedia(infoPesan, pushName, isHistory, isFromMe, u
     return null;
 }
 
+async function unduhMediaDenganRetry(pesanMedia, tipeUnduh, idPengirim) {
+    let isPlaintext = false;
+    if (idPengirim) {
+        if (idPengirim.endsWith('@newsletter')) isPlaintext = true;
+    }
+    if (!pesanMedia.mediaKey) isPlaintext = true;
+
+    if (isPlaintext) {
+        let targetUrl = pesanMedia.url;
+        if (!targetUrl) {
+            if (pesanMedia.directPath) targetUrl = 'https://mmg.whatsapp.net' + pesanMedia.directPath;
+        }
+        if (!targetUrl) throw new Error('URL media saluran tidak ditemukan.');
+        const res = await fetch(targetUrl);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const arrBuf = await res.arrayBuffer();
+        return { isBuffer: true, data: Buffer.from(arrBuf) };
+    }
+
+    let lastErr = null;
+    for (let percobaan = 1; percobaan <= 3; percobaan++) {
+        try {
+            const stream = await downloadContentFromMessage(pesanMedia, tipeUnduh);
+            return { isBuffer: false, data: stream };
+        } catch (e) {
+            lastErr = e;
+            await delay(percobaan * 2500);
+        }
+    }
+    throw lastErr;
+}
+
 async function eksekusiUnduhKirimMedia(task) {
     const { infoPesan, pushName, isHistory, isFromMe, placeholderMsgId } = task;
     const idPengirim = infoPesan.key.remoteJid;
@@ -1749,21 +1923,32 @@ async function eksekusiUnduhKirimMedia(task) {
     try {
         let hasilKirim = null;
         let isMediaRaksasa = false;
-        if (ukuranBytes > 49 * 1024 * 1024) isMediaRaksasa = true;
+        if (ukuranBytes > 20 * 1024 * 1024) isMediaRaksasa = true;
 
         if (isMediaRaksasa) {
             const tempFilePath = path.join(os.tmpdir(), namaFileFinal);
+            let writeStream = null;
             try {
-                const writeStream = fs.createWriteStream(tempFilePath);
-                const stream = await downloadContentFromMessage(pesanMedia, tipeUnduh);
-
-                await new Promise((resolve, reject) => {
-                    stream.on('data', (chunk) => writeStream.write(chunk));
-                    stream.on('end', () => writeStream.end());
-                    writeStream.on('finish', resolve);
-                    writeStream.on('error', reject);
-                    stream.on('error', reject);
-                });
+                const dlRes = await unduhMediaDenganRetry(pesanMedia, tipeUnduh, idPengirim);
+                if (dlRes.isBuffer) {
+                    fs.writeFileSync(tempFilePath, dlRes.data);
+                } else {
+                    writeStream = fs.createWriteStream(tempFilePath);
+                    const stream = dlRes.data;
+                    await new Promise((resolve, reject) => {
+                        stream.on('data', (chunk) => writeStream.write(chunk));
+                        stream.on('end', () => writeStream.end());
+                        writeStream.on('finish', resolve);
+                        writeStream.on('error', (err) => {
+                            try { writeStream.destroy(); } catch (e) {}
+                            reject(err);
+                        });
+                        stream.on('error', (err) => {
+                            try { writeStream.destroy(); } catch (e) {}
+                            reject(err);
+                        });
+                    });
+                }
 
                 const cekUkuranFisik = fs.statSync(tempFilePath).size;
                 const cMb = Math.round(cekUkuranFisik / 1024 / 1024);
@@ -1786,14 +1971,11 @@ async function eksekusiUnduhKirimMedia(task) {
                 }
             }
         } else {
-            const stream = await downloadContentFromMessage(pesanMedia, tipeUnduh);
-            const buffer = await streamKeBuffer(stream);
+            const dlRes = await unduhMediaDenganRetry(pesanMedia, tipeUnduh, idPengirim);
+            const buffer = dlRes.isBuffer ? dlRes.data : await streamKeBuffer(dlRes.data);
 
             const tgOpts = { caption: teksCaption, parse_mode: 'Markdown' };
-            if (placeholderMsgId) tgOpts.reply_to_message_id = placeholderMsgId;
-
             const tgOptsPlain = { caption: teksCaption };
-            if (placeholderMsgId) tgOptsPlain.reply_to_message_id = placeholderMsgId;
 
             if (tipeUnduh === 'image') {
                 hasilKirim = await kirimKeTopik({ jid: idPengirim }, (tId) => 
@@ -2082,16 +2264,28 @@ async function prosesStatusBroadcast(infoPesan) {
     if (statusMsg) {
         if (statusMsg.ephemeralMessage) statusMsg = statusMsg.ephemeralMessage.message;
     }
+    if (statusMsg) {
+        if (statusMsg.documentWithCaptionMessage) statusMsg = statusMsg.documentWithCaptionMessage.message;
+    }
+    if (statusMsg) {
+        if (statusMsg.viewOnceMessage) statusMsg = statusMsg.viewOnceMessage.message;
+        else if (statusMsg.viewOnceMessageV2) statusMsg = statusMsg.viewOnceMessageV2.message;
+    }
     if (!statusMsg) return;
 
     const infoPembuat = isMyOwn ? { nama: 'ANDA SENDIRI' } : ambilInfoKontak(infoPesan.key.participant, infoPesan.pushName);
     
     let teksKonten = statusMsg.conversation;
     if (!teksKonten) teksKonten = statusMsg.extendedTextMessage?.text;
+    if (!teksKonten) teksKonten = statusMsg.imageMessage?.caption;
+    if (!teksKonten) teksKonten = statusMsg.videoMessage?.caption;
+    if (!teksKonten) teksKonten = statusMsg.documentMessage?.caption;
     if (!teksKonten) teksKonten = '';
 
     let pesanMedia = statusMsg.imageMessage;
     if (!pesanMedia) pesanMedia = statusMsg.videoMessage;
+    if (!pesanMedia) pesanMedia = statusMsg.audioMessage;
+    if (!pesanMedia) pesanMedia = statusMsg.documentMessage;
 
     let contextInfo = statusMsg.extendedTextMessage?.contextInfo;
     if (!contextInfo) contextInfo = statusMsg.imageMessage?.contextInfo;
@@ -2126,34 +2320,66 @@ async function prosesStatusBroadcast(infoPesan) {
         if (pesanMedia) {
             let tipeUnduh = 'video';
             if (statusMsg.imageMessage) tipeUnduh = 'image';
+            else if (statusMsg.audioMessage) tipeUnduh = 'audio';
+            else if (statusMsg.documentMessage) tipeUnduh = 'document';
 
-            const stream = await downloadContentFromMessage(pesanMedia, tipeUnduh);
-            const buffer = await streamKeBuffer(stream);
-            
+            let ukuranBytes = 0;
+            if (pesanMedia.fileLength) ukuranBytes = parseInt(pesanMedia.fileLength, 10);
+
+            const dlRes = await unduhMediaDenganRetry(pesanMedia, tipeUnduh, 'status@broadcast');
             const tgOpts = { caption: caption, parse_mode: 'Markdown' };
             const tgOptsPlain = { caption: caption };
-            
-            if (tipeUnduh === 'image') {
-                hasilStatus = await kirimKeTopik({ sysKey: 'statusWA' }, (tId) => 
-                    safeTG(
-                        () => tgBot.sendPhoto(TG_GROUP_ID, buffer, { ...tgOpts, message_thread_id: tId }, { filename: 'status.jpg', contentType: 'image/jpeg' }),
-                        () => tgBot.sendPhoto(TG_GROUP_ID, buffer, { ...tgOptsPlain, message_thread_id: tId }, { filename: 'status.jpg', contentType: 'image/jpeg' })
-                    )
-                );
+
+            if (ukuranBytes > 20 * 1024 * 1024) {
+                const tempStatusPath = path.join(os.tmpdir(), `status_${infoPesan.key.id}.bin`);
+                try {
+                    const bufStatus = dlRes.isBuffer ? dlRes.data : await streamKeBuffer(dlRes.data);
+                    fs.writeFileSync(tempStatusPath, bufStatus);
+                    hasilStatus = await uploadBesarMTProto(tempStatusPath, `status_${infoPesan.key.id}.mp4`, 'video/mp4', caption, TG_GROUP_ID, dbConfig.sysTopics.statusWA, null);
+                } finally {
+                    if (fs.existsSync(tempStatusPath)) { try { fs.unlinkSync(tempStatusPath); } catch (e) {} }
+                }
             } else {
-                hasilStatus = await kirimKeTopik({ sysKey: 'statusWA' }, (tId) => 
-                    safeTG(
-                        () => tgBot.sendVideo(TG_GROUP_ID, buffer, { ...tgOpts, message_thread_id: tId }, { filename: 'status.mp4', contentType: 'video/mp4' }),
-                        () => tgBot.sendVideo(TG_GROUP_ID, buffer, { ...tgOptsPlain, message_thread_id: tId }, { filename: 'status.mp4', contentType: 'video/mp4' })
-                    )
-                );
+                const buffer = dlRes.isBuffer ? dlRes.data : await streamKeBuffer(dlRes.data);
+                if (tipeUnduh === 'image') {
+                    hasilStatus = await kirimKeTopik({ sysKey: 'statusWA' }, (tId) => 
+                        safeTG(
+                            () => tgBot.sendPhoto(TG_GROUP_ID, buffer, { ...tgOpts, message_thread_id: tId }, { filename: 'status.jpg', contentType: 'image/jpeg' }),
+                            () => tgBot.sendPhoto(TG_GROUP_ID, buffer, { ...tgOptsPlain, message_thread_id: tId }, { filename: 'status.jpg', contentType: 'image/jpeg' })
+                        )
+                    );
+                } else if (tipeUnduh === 'audio') {
+                    hasilStatus = await kirimKeTopik({ sysKey: 'statusWA' }, (tId) => 
+                        safeTG(
+                            () => tgBot.sendVoice(TG_GROUP_ID, buffer, { ...tgOpts, message_thread_id: tId }, { filename: 'status.ogg', contentType: 'audio/ogg' }),
+                            () => tgBot.sendVoice(TG_GROUP_ID, buffer, { ...tgOptsPlain, message_thread_id: tId }, { filename: 'status.ogg', contentType: 'audio/ogg' })
+                        )
+                    );
+                } else if (tipeUnduh === 'document') {
+                    hasilStatus = await kirimKeTopik({ sysKey: 'statusWA' }, (tId) => 
+                        safeTG(
+                            () => tgBot.sendDocument(TG_GROUP_ID, buffer, { ...tgOpts, message_thread_id: tId }, { filename: 'status_doc', contentType: 'application/octet-stream' }),
+                            () => tgBot.sendDocument(TG_GROUP_ID, buffer, { ...tgOptsPlain, message_thread_id: tId }, { filename: 'status_doc', contentType: 'application/octet-stream' })
+                        )
+                    );
+                } else {
+                    hasilStatus = await kirimKeTopik({ sysKey: 'statusWA' }, (tId) => 
+                        safeTG(
+                            () => tgBot.sendVideo(TG_GROUP_ID, buffer, { ...tgOpts, message_thread_id: tId }, { filename: 'status.mp4', contentType: 'video/mp4' }),
+                            () => tgBot.sendVideo(TG_GROUP_ID, buffer, { ...tgOptsPlain, message_thread_id: tId }, { filename: 'status.mp4', contentType: 'video/mp4' })
+                        )
+                    );
+                }
             }
             if (global.gc) global.gc();
-        } else {
+        } else if (teksKonten.trim() !== '') {
             hasilStatus = await kirimKeTopik({ sysKey: 'statusWA' }, (tId) => kirimPesanTeksAman(TG_GROUP_ID, caption, { message_thread_id: tId, parse_mode: 'Markdown' }));
         }
         if (hasilStatus) {
-            if (hasilStatus.message_id) cacheWaMsgToTg.set(infoPesan.key.id, hasilStatus.message_id);
+            if (hasilStatus.message_id) {
+                cacheWaMsgToTg.set(infoPesan.key.id, hasilStatus.message_id);
+                await simpanPemetaanReply(hasilStatus.message_id, { waJid: 'status@broadcast', waMsg: { key: infoPesan.key, message: infoPesan.message } });
+            }
         }
     } catch (e) { console.error('[STATUS ERROR]', e.message); }
 
@@ -2583,9 +2809,16 @@ async function mulaiBotWhatsApp() {
                 if (statusCode === 401) isLoggedOut = true;
 
                 if (isLoggedOut) {
-                    try { await authCollection.deleteMany({}); } catch (e) {}
-                    perbaruiStatusTelegram(`Logout (${statusCode}) - perlu /login ulang.`, true);
+                    global.hitungLogout401 = (global.hitungLogout401 ? global.hitungLogout401 : 0) + 1;
+                    if (global.hitungLogout401 >= 2) {
+                        try { await authCollection.deleteMany({}); } catch (e) {}
+                        global.hitungLogout401 = 0;
+                        perbaruiStatusTelegram(`Logout (${statusCode}) - perlu /login ulang.`, true);
+                    } else {
+                        perbaruiStatusTelegram(`Sinyal Logout (${statusCode}) 1/2, mencoba verifikasi ulang...`, true);
+                    }
                 } else { 
+                    global.hitungLogout401 = 0;
                     perbaruiStatusTelegram(`Terputus (${statusCode}), menyambung ulang...`, true); 
                 }
                 setTimeout(mulaiBotWhatsApp, 5000);
@@ -2766,7 +2999,7 @@ async function mulaiBotWhatsApp() {
                 }
 
                 if (update.update.status) {
-                    const tgData = msgMapCache.get(update.key.id);
+                    const tgData = await ambilPemetaanSent(update.key.id);
                     if (tgData) {
                         const st = update.update.status;
                         if (st === 2) await setTGReaksi(tgData.tgMsgId, '👍');
@@ -2900,6 +3133,7 @@ process.on('SIGTERM', async () => {
     if (timerSinkronRiwayat) clearTimeout(timerSinkronRiwayat);
     stealthEngine.hentikanBeaconJittering();
     if (globalSock) globalSock.end();
+    await putuskanMTProto();
     await mongoClient.close();
     process.exit(0);
 });
