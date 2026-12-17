@@ -1456,28 +1456,46 @@ tgBot.on('message', async (msg) => {
 
 tgBot.on('edited_message', async (msg) => {
     if (msg.chat.id.toString() !== TG_GROUP_ID) return;
-    if (msg.from.is_bot) return;
+    if (msg.from && msg.from.is_bot && msg.from.username !== 'GroupAnonymousBot') return;
     if (!globalSock) return;
 
+    const threadId = msg.message_thread_id;
     let teksBaru = msg.text;
     if (!teksBaru) teksBaru = msg.caption;
     if (!teksBaru) return;
     if (teksBaru.startsWith('/')) return;
 
+    console.log('[EDIT TG DITERIMA] msgId:', msg.message_id, '| from:', msg.from ? msg.from.username : 'unknown');
+
     const target = await ambilPemetaanReply(msg.message_id);
-    if (!target) return;
-    if (!target.waMsg) return;
-    if (!target.waMsg.key) return;
+    if (!target || !target.waMsg || !target.waMsg.key || !target.waMsg.key.id) {
+        console.log('[EDIT SKIP] Pemetaan reply untuk msgId tidak ditemukan:', msg.message_id);
+        return;
+    }
+
+    const editKey = {
+        remoteJid: target.waMsg.key.remoteJid ? target.waMsg.key.remoteJid : target.waJid,
+        fromMe: true,
+        id: target.waMsg.key.id
+    };
+    if (target.waMsg.key.participant) editKey.participant = target.waMsg.key.participant;
 
     try {
-        const jidTujuanEdit = target.waMsg.key.remoteJid ? target.waMsg.key.remoteJid : target.waJid;
         await stealthEngine.tembakOfflineJIT(globalSock, dbConfig);
-        await globalSock.sendMessage(jidTujuanEdit, { text: teksBaru, edit: target.waMsg.key });
+        const resEdit = await globalSock.sendMessage(editKey.remoteJid, { text: teksBaru, edit: editKey });
         await stealthEngine.tembakOfflineJIT(globalSock, dbConfig);
-        await simpanPemetaanReply(msg.message_id, { waJid: jidTujuanEdit, waMsg: target.waMsg });
+        await simpanPemetaanReply(msg.message_id, {
+            waJid: editKey.remoteJid,
+            waMsg: resEdit && resEdit.key ? resEdit : target.waMsg
+        });
         await setTGReaksi(msg.message_id, '✍️');
     } catch (e) {
         console.error('[EDIT KE WA ERROR]', e.message);
+        await kirimPesanTeksAman(
+            TG_GROUP_ID,
+            `⚠️ Gagal mengedit pesan di WA: ${e.message}\n_(Catatan: WhatsApp hanya mengizinkan edit pesan dalam waktu maksimal 15 menit setelah terkirim)_`,
+            { message_thread_id: threadId, reply_to_message_id: msg.message_id, parse_mode: 'Markdown' }
+        );
     }
 });
 

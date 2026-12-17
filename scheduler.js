@@ -764,20 +764,44 @@ async function tanganiPerintah(cmd, teksPenuh, msg, targetJid, threadId, balasPe
             return true;
         }
 
-        const parsed = ekstrakArgumenWaktuDanTeks(mIdx[2], timeZone);
-        if (!parsed || !parsed.pesan) {
-            await balasPerintah('⚠️ Format waktu/pesan baru tidak valid. Contoh: `/editjadwal 1 tiap bulan 09:00 Teks baru`', { parse_mode: 'Markdown' });
-            return true;
+        const targetDoc = list[nomor];
+        const argEdit = mIdx[2].trim();
+        const parsed = ekstrakArgumenWaktuDanTeks(argEdit, timeZone);
+
+        let sendAtBaru = targetDoc.sendAt;
+        let repeatBaru = targetDoc.repeat || null;
+        let pesanBaru = targetDoc.text;
+
+        if (parsed && parsed.pesan) {
+            if (parsed.sendAt <= Date.now()) {
+                await balasPerintah('⚠️ Waktu jadwal baru sudah lewat. Masukkan waktu di masa depan.');
+                return true;
+            }
+            sendAtBaru = parsed.sendAt;
+            repeatBaru = parsed.repeat || null;
+            pesanBaru = parsed.pesan;
+        } else {
+            const hanyaWaktu = parseWaktuJadwal(argEdit, timeZone);
+            if (hanyaWaktu && hanyaWaktu.sendAt) {
+                if (hanyaWaktu.sendAt <= Date.now()) {
+                    await balasPerintah('⚠️ Waktu jadwal baru sudah lewat. Masukkan waktu di masa depan.');
+                    return true;
+                }
+                sendAtBaru = hanyaWaktu.sendAt;
+                repeatBaru = hanyaWaktu.repeat || null;
+            } else {
+                // Hanya mengedit isi pesan, pertahankan waktu & pola lama
+                pesanBaru = argEdit;
+            }
         }
 
-        const targetDoc = list[nomor];
         await scheduledCollection.updateOne(
             { _id: targetDoc._id },
-            { $set: { sendAt: parsed.sendAt, repeat: parsed.repeat || null, text: parsed.pesan } }
+            { $set: { sendAt: sendAtBaru, repeat: repeatBaru, text: pesanBaru } }
         );
 
         await balasPerintah(
-            `✏️ *JADWAL DIPERBARUI*\n🔁 Pola: *${deskripsiRepeat(parsed.repeat)}*\n🕒 Waktu berikutnya: *${formatWaktuZona(parsed.sendAt, timeZone)}*\n💬 Pesan baru: "${parsed.pesan}"`,
+            `✏️ *JADWAL DIPERBARUI*\n🔁 Pola: *${deskripsiRepeat(repeatBaru)}*\n🕒 Waktu berikutnya: *${formatWaktuZona(sendAtBaru, timeZone)}*\n💬 Pesan baru: "${pesanBaru}"`,
             { parse_mode: 'Markdown' }
         );
         return true;
