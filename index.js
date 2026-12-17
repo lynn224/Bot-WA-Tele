@@ -126,6 +126,7 @@ setTimeout(daftarkanMenuPerintah, 6000);
 const cacheAntiSpam = new NodeCache({ stdTTL: 3600, maxKeys: 2000, checkperiod: 600 });
 const cacheAntiDelete = new NodeCache({ stdTTL: 86400, maxKeys: 2000, checkperiod: 600 });
 const cacheDedupProtokol = new NodeCache({ stdTTL: 120, maxKeys: 500 });
+const cacheEditDariTG = new NodeCache({ stdTTL: 60, maxKeys: 500 });
 const statusMemory = new NodeCache({ stdTTL: 86400, maxKeys: 1000 });
 const msgMapCache = new NodeCache({ stdTTL: 86400, maxKeys: 2000 });
 const cacheTgMsgToWaMemori = new NodeCache({ stdTTL: 3 * 86400, maxKeys: 2000 });
@@ -436,28 +437,42 @@ async function ambilPemetaanReply(tgMsgId) {
     }
 }
 
-async function simpanPemetaanSent(waMsgId, tgMsgId, threadId) {
-    const data = { tgMsgId, threadId };
+async function simpanPemetaanSent(waMsgId, tgMsgId, threadId, meta = {}) {
+    if (!waMsgId || !tgMsgId) return;
+    const data = {
+        tgMsgId,
+        threadId,
+        isMedia: !!meta.isMedia,
+        prefixHeader: meta.prefixHeader || ''
+    };
     msgMapCache.set(waMsgId, data);
+    cacheWaMsgToTg.set(waMsgId, tgMsgId);
     if (!replyMapCollection) return;
     try {
         await replyMapCollection.updateOne(
             { _id: 'wa_' + waMsgId },
-            { $set: { tgMsgId, threadId, createdAt: new Date() } },
+            { $set: { ...data, createdAt: new Date() } },
             { upsert: true }
         );
     } catch (e) {}
 }
 
 async function ambilPemetaanSent(waMsgId) {
+    if (!waMsgId) return null;
     const dariMemori = msgMapCache.get(waMsgId);
     if (dariMemori) return dariMemori;
     if (!replyMapCollection) return null;
     try {
         const doc = await replyMapCollection.findOne({ _id: 'wa_' + waMsgId });
         if (!doc) return null;
-        const data = { tgMsgId: doc.tgMsgId, threadId: doc.threadId };
+        const data = {
+            tgMsgId: doc.tgMsgId,
+            threadId: doc.threadId,
+            isMedia: !!doc.isMedia,
+            prefixHeader: doc.prefixHeader || ''
+        };
         msgMapCache.set(waMsgId, data);
+        cacheWaMsgToTg.set(waMsgId, doc.tgMsgId);
         return data;
     } catch (e) {
         return null;
@@ -644,90 +659,100 @@ function ambilInfoKontak(jid, pushNameFallback) {
     };
 }
 
-async function prosesProtokolPesan(protoMsg, jidPelaku) {
-    if (!protoMsg) return;
-    if (!protoMsg.key) return;
-    if (!protoMsg.key.id) return;
+async function prosesProtokolPesan(protoMsg, jidPelaku, fallbackRemoteJid = null) {
+    if (!protoMsg || !protoMsg.key || !protoMsg.key.id) return;
 
     const idTarget = protoMsg.key.id;
-    const jidChat = protoMsg.key.remoteJid;
-    
-    let isHapus = false;
-    if (protoMsg.type === 0) isHapus = true;
-    if (protoMsg.type === 'REVOKE') isHapus = true;
+    let jidChat = protoMsg.key.remoteJid || fallbackRemoteJid;
+    if (!jidChat) return;
 
-    let isEdit = false;
-    if (protoMsg.type === 14) isEdit = true;
-    if (protoMsg.type === 'MESSAGE_EDIT') isEdit = true;
-
-    if (!isHapus) {
-        if (!isEdit) return;
+    // Resolusi topik lintas LID <-> PN
+    if (!dbConfig.topik[jidChat]) {
+        if (dbConfig.lidMap[jidChat] && dbConfig.topik[dbConfig.lidMap[jidChat]]) {
+            jidChat = dbConfig.lidMap[jidChat];
+        } else {
+            for (const [lidK, pnV] of Object.entries(dbConfig.lidMap)) {
+                if (pnV === jidChat && dbConfig.topik[lidK]) {
+                    jidChat = lidK;
+                    break;
+                }
+            }
+        }
     }
 
-    let pSfx = 'edit';
-    if (isHapus) pSfx = 'hapus';
+    const isHapus = (protoMsg.type === 0 || protoMsg.type === 'REVOKE');
+    const isEdit = (protoMsg.type === 14 || protoMsg.type === 'MESSAGE_EDIT');
+    if (!isHapus && !isEdit) return;
 
-    const dedupKey = pSfx + '-' + idTarget;
-    if (cacheDedupProtokol.has(dedupKey)) return; 
+    // Ekstrak teks baru jika event adalah edit
+    let teksBaru = null;
+    if (isEdit) {
+        const editedContent = unwrapMessageContent(protoMsg.editedMessage);
+        if (editedContent) {
+            teksBaru = editedContent.conversation
+                || editedContent.extendedTextMessage?.text
+                || editedContent.imageMessage?.caption
+                || editedContent.videoMessage?.caption
+                || editedContent.documentMessage?.caption
+                || null;
+        }
+        if (!teksBaru) teksBaru = '(media/tidak terbaca)';
+
+        // Cegah echo/loop jika edit ini baru saja dikirim dari Telegram
+        if (cacheEditDariTG.get(idTarget) === teksBaru) {
+            console.log('[EDIT ECHO SKIP] Abaikan pantulan edit dari Telegram:', idTarget);
+            return;
+        }
+    }
+
+    // Dedup key menyertakan teksBaru untuk edit agar edit berurutan tidak terblokir
+    const dedupKey = isHapus ? ('hapus-' + idTarget) : ('edit-' + idTarget + '-' + teksBaru);
+    if (cacheDedupProtokol.has(dedupKey)) return;
     cacheDedupProtokol.set(dedupKey, true);
 
-    if (!dbConfig.topik[jidChat]) return; 
+    if (!dbConfig.topik[jidChat]) return;
 
     const dataAsli = cacheAntiDelete.get(idTarget);
-    
-    let namaPengirim = null;
-    if (dataAsli) {
-        if (dataAsli.pengirim) namaPengirim = dataAsli.pengirim;
-    }
+    let namaPengirim = (dataAsli && dataAsli.pengirim)
+        ? dataAsli.pengirim
+        : (jidPelaku ? ambilInfoKontak(jidPelaku, null).nama : ambilInfoKontak(jidChat, null).nama);
 
-    if (!namaPengirim) {
-        if (jidPelaku) namaPengirim = ambilInfoKontak(jidPelaku, null).nama;
-        else namaPengirim = ambilInfoKontak(jidChat, null).nama;
-    }
-
-    let tgMsgIdAsli = cacheWaMsgToTg.get(idTarget);
-    if (!tgMsgIdAsli) {
-        const temp = msgMapCache.get(idTarget);
-        if (temp) tgMsgIdAsli = temp.tgMsgId;
-    }
-    
+    const mapSent = await ambilPemetaanSent(idTarget);
+    let tgMsgIdAsli = mapSent ? mapSent.tgMsgId : cacheWaMsgToTg.get(idTarget);
     const threadIdChat = dbConfig.topik[jidChat];
     const groupIdBersih = TG_GROUP_ID.toString().replace('-100', '');
-    
+
     let linkAsli = '';
-    if (tgMsgIdAsli) {
-        if (threadIdChat) {
-            linkAsli = `\n🔗 [Lihat pesan asli](https://t.me/c/${groupIdBersih}/${threadIdChat}/${tgMsgIdAsli})`;
-        }
+    if (tgMsgIdAsli && threadIdChat) {
+        linkAsli = `\n🔗 [Lihat pesan asli](https://t.me/c/${groupIdBersih}/${threadIdChat}/${tgMsgIdAsli})`;
     }
 
     let note = '';
     if (isHapus) {
-        let isiHapus = "(media, isi tidak tercatat)";
-        if (dataAsli) {
-            if (dataAsli.teks) isiHapus = dataAsli.teks;
-        }
+        const isiHapus = (dataAsli && dataAsli.teks) ? dataAsli.teks : '(media, isi tidak tercatat)';
         note = `🗑️ *Pesan Dihapus*\n👤 Dari: ${namaPengirim}\n💬 Isi pesan: "${isiHapus}"${linkAsli}`;
     } else {
-        let teksBaru = null;
-        if (protoMsg.editedMessage) {
-            if (protoMsg.editedMessage.conversation) teksBaru = protoMsg.editedMessage.conversation;
-        }
-        if (!teksBaru) {
-            if (protoMsg.editedMessage) {
-                if (protoMsg.editedMessage.extendedTextMessage) {
-                    if (protoMsg.editedMessage.extendedTextMessage.text) teksBaru = protoMsg.editedMessage.extendedTextMessage.text;
+        const isiLama = (dataAsli && dataAsli.teks) ? dataAsli.teks : '(tidak tercatat)';
+        note = `✏️ *Pesan Diedit*\n👤 Dari: ${namaPengirim}\n📝 Sebelum: "${isiLama}"\n📝 Sesudah: "${teksBaru}"${linkAsli}`;
+
+        // SINKRONISASI LANGSUNG: Edit pesan asli di Telegram jika pemetaan ditemukan
+        if (tgMsgIdAsli && teksBaru !== '(media/tidak terbaca)') {
+            const prefix = (mapSent && mapSent.prefixHeader) ? mapSent.prefixHeader : '';
+            const kontenTgBaru = `${prefix}💬 ${teksBaru}\n_(✏️ diedit)_`;
+            try {
+                if (mapSent && mapSent.isMedia) {
+                    await safeTG(
+                        () => tgBot.editMessageCaption(`${prefix}${teksBaru}\n_(✏️ diedit)_`, { chat_id: TG_GROUP_ID, message_id: tgMsgIdAsli, parse_mode: 'Markdown' }),
+                        () => tgBot.editMessageCaption(`${prefix}${teksBaru}\n(diedit)`, { chat_id: TG_GROUP_ID, message_id: tgMsgIdAsli })
+                    );
+                } else {
+                    await editPesanTeksAman(kontenTgBaru, { chat_id: TG_GROUP_ID, message_id: tgMsgIdAsli, parse_mode: 'Markdown' });
                 }
+            } catch (errEditTg) {
+                console.error('[SYNC EDIT WA->TG ERROR]', errEditTg.message);
             }
         }
-        if (!teksBaru) teksBaru = '(media/tidak terbaca)';
 
-        let isiLama = "(tidak tercatat)";
-        if (dataAsli) {
-            if (dataAsli.teks) isiLama = dataAsli.teks;
-        }
-        note = `✏️ *Pesan Diedit*\n👤 Dari: ${namaPengirim}\n📝 Sebelum: "${isiLama}"\n📝 Sesudah: "${teksBaru}"${linkAsli}`;
-        
         if (dataAsli) cacheAntiDelete.set(idTarget, { ...dataAsli, teks: teksBaru });
     }
 
@@ -989,7 +1014,7 @@ tgBot.on('message', async (msg) => {
     };
 
     if (cmd === '/help') {
-        const help = `🛠️ *MENU COMMAND*\n\n*Penjadwalan Pesan*:\n/jadwal [waktu] [pesan] - Jadwalkan pesan (cth: 10m, 14:30, 25/12/2026, tiap tgl 25, tiap bulan, tiap tahun 17/08)\`10m\`, \`2j\`, \`14:30\`, \`besok 08:00\`)\n/listjadwal - Lihat daftar pesan terjadwal\n/editjadwal [no] [waktu] [pesan] - Edit jadwal\n/bataljadwal [no/semua] - Batalkan jadwal\n/smartcancel [on/off/reset] - Atur auto-batal jadwal (personal/global)\n\n*Umum* (di 📌 Perintah Bot):\n/status - Diagnostik server & antrean\n/stealth [on/off] - Mode hantu\n/centangbiru - Ubah pesan target jadi centang biru\n/setmedia [MB] - Set batas media\n/mystatus - Laporan viewer status Anda\n/online - Status online semua kontak\n/restart - Restart bot\n/login [nomor] - Tautkan nomor WA\n\n*Kata Kunci*:\n/addkata, /listkata, /delkata, /blacklistkata, /unblacklistkata\n\n*Status WA*:\n/nostatus, /yesstatus\n\n*Topik Kontak*:\n/info - Detail & Status Online Real-time kontak\n/mute, /unmute, /hapustopik\n\n*Lainnya*:\n/hapussemuatopik konfirmasi - Hapus semua topik\n\n💬 Ketik langsung di topik untuk kirim pesan. Reply pesan untuk membalas spesifik, atau Edit pesan Telegram untuk mengedit pesan di WA.`;
+        const help = `🛠️ *MENU COMMAND*\n\n*Penjadwalan Pesan*:\n/jadwal [waktu] [pesan] - Jadwalkan pesan (cth: 10m, 14:30, 25/12/2026, tiap tgl 25, tiap bulan, tiap tahun 17/08)\n/listjadwal - Lihat daftar pesan terjadwal\n/editjadwal [no] [waktu] [pesan] - Edit jadwal\n/bataljadwal [no/semua] - Batalkan jadwal\n/smartcancel [on/off/reset] - Atur auto-batal jadwal (personal/global)\n\n*Umum* (di 📌 Perintah Bot):\n/status - Diagnostik server & antrean\n/stealth [on/off] - Mode hantu\n/centangbiru - Ubah pesan target jadi centang biru\n/setmedia [MB] - Set batas media\n/mystatus - Laporan viewer status Anda\n/online - Status online semua kontak\n/restart - Restart bot\n/login [nomor] - Tautkan nomor WA\n\n*Kata Kunci*:\n/addkata, /listkata, /delkata, /blacklistkata, /unblacklistkata\n\n*Status WA*:\n/nostatus, /yesstatus\n\n*Topik Kontak*:\n/info - Detail & Status Online Real-time kontak\n/mute, /unmute, /hapustopik\n\n*Lainnya*:\n/hapussemuatopik konfirmasi - Hapus semua topik\n\n💬 Ketik langsung di topik untuk kirim pesan. Reply pesan untuk membalas spesifik, atau Edit pesan Telegram untuk mengedit pesan di WA.`;
         return balasPerintah(help, { parse_mode: 'Markdown' });
     }
 
@@ -1380,6 +1405,10 @@ tgBot.on('message', async (msg) => {
 
     // ---- BALAS KE WA (teks & media) DARI TELEGRAM ----
     if (targetJid) {
+        if (!globalSock && !teks.startsWith('/')) {
+            await kirimPesanTeksAman(TG_GROUP_ID, '⚠️ Koneksi WhatsApp sedang terputus/reconnect. Pesan belum terkirim, silakan kirim ulang beberapa detik lagi.', { message_thread_id: threadId, reply_to_message_id: msg.message_id });
+            return;
+        }
         if (globalSock) {
             if (!teks.startsWith('/')) {
                 
@@ -1481,12 +1510,14 @@ tgBot.on('edited_message', async (msg) => {
     if (target.waMsg.key.participant) editKey.participant = target.waMsg.key.participant;
 
     try {
+        cacheEditDariTG.set(editKey.id, teksBaru);
         await stealthEngine.tembakOfflineJIT(globalSock, dbConfig);
-        const resEdit = await globalSock.sendMessage(editKey.remoteJid, { text: teksBaru, edit: editKey });
+        await globalSock.sendMessage(editKey.remoteJid, { text: teksBaru, edit: editKey });
         await stealthEngine.tembakOfflineJIT(globalSock, dbConfig);
+        // Pertahankan target.waMsg asli (JANGAN ditimpa resEdit) agar edit ke-2 dst tetap valid
         await simpanPemetaanReply(msg.message_id, {
             waJid: editKey.remoteJid,
-            waMsg: resEdit && resEdit.key ? resEdit : target.waMsg
+            waMsg: target.waMsg
         });
         await setTGReaksi(msg.message_id, '✍️');
     } catch (e) {
@@ -2143,8 +2174,11 @@ async function eksekusiUnduhKirimMedia(task) {
 
         if (hasilKirim) {
             if (hasilKirim.message_id) {
-                simpanPemetaanReply(hasilKirim.message_id, { waJid: idPengirim, waMsg: { key: infoPesan.key, message: infoPesan.message } });
-                cacheWaMsgToTg.set(infoPesan.key.id, hasilKirim.message_id);
+                await simpanPemetaanReply(hasilKirim.message_id, { waJid: idPengirim, waMsg: { key: infoPesan.key, message: infoPesan.message } });
+                await simpanPemetaanSent(infoPesan.key.id, hasilKirim.message_id, threadIdTarget, {
+                    isMedia: true,
+                    prefixHeader: `${ctx.tagNotice}${ctx.awalan}${ctx.prefixArah}${ctx.quoteBlock}`
+                });
                 if (placeholderMsgId) {
                     try { await tgBot.deleteMessage(TG_GROUP_ID, placeholderMsgId); } catch (e) {}
                 }
@@ -2183,8 +2217,8 @@ async function eksekusiJalurVIP(infoPesan, pushName, isHistory, isFromMe = false
         if (hasil) {
             if (hasil.message_id) {
                 if (threadIdTarget) {
-                    simpanPemetaanReply(hasil.message_id, { waJid: idPengirim, waMsg: { key: infoPesan.key, message: infoPesan.message } });
-                    cacheWaMsgToTg.set(infoPesan.key.id, hasil.message_id);
+                    await simpanPemetaanReply(hasil.message_id, { waJid: idPengirim, waMsg: { key: infoPesan.key, message: infoPesan.message } });
+                    await simpanPemetaanSent(infoPesan.key.id, hasil.message_id, threadIdTarget, { isMedia: false });
                 }
             }
         }
@@ -3118,12 +3152,16 @@ async function mulaiBotWhatsApp() {
                         const st = update.update.status;
                         if (st === 2) await setTGReaksi(tgData.tgMsgId, '👍');
                         else if (st === 3) await setTGReaksi(tgData.tgMsgId, '👌');
-                        else if (st === 4) { await setTGReaksi(tgData.tgMsgId, '👀'); msgMapCache.del(update.key.id); }
+                        else if (st === 4) { await setTGReaksi(tgData.tgMsgId, '👀'); }
                     }
                 }
 
-                if (update.update.protocolMessage) {
-                    await prosesProtokolPesan(update.update.protocolMessage, update.key.participant);
+                const updUnwrapped = unwrapMessageContent(update.update.message);
+                const protoUpd = update.update.protocolMessage
+                    || updUnwrapped?.protocolMessage
+                    || updUnwrapped?.editedMessage?.message?.protocolMessage;
+                if (protoUpd) {
+                    await prosesProtokolPesan(protoUpd, update.key.participant, update.key.remoteJid);
                 }
             }
         });
@@ -3135,34 +3173,33 @@ async function mulaiBotWhatsApp() {
 
             for (const infoPesan of chatUpdate.messages) {
                 if (!infoPesan) continue;
-                if (!infoPesan.message) continue;
+                if (!infoPesan.message) {
+                    if (infoPesan.key && infoPesan.key.remoteJid !== 'status@broadcast') {
+                        console.warn('[WA MSG KOSONG/DECRYPT GAGAL]', infoPesan.key.remoteJid, infoPesan.key.id, infoPesan.messageStubType || '');
+                    }
+                    continue;
+                }
 
                 const idPesan = infoPesan.key.id;
-                
+                const jid = infoPesan.key.remoteJid;
+                const unwrappedUpsert = unwrapMessageContent(infoPesan.message);
+
+                const protoLangsung = unwrappedUpsert?.protocolMessage;
+                const protoDalamEdit = unwrappedUpsert?.editedMessage?.message?.protocolMessage;
+
+                if (protoLangsung) {
+                    await prosesProtokolPesan(protoLangsung, infoPesan.key.participant, jid);
+                    continue;
+                } else if (protoDalamEdit) {
+                    await prosesProtokolPesan(protoDalamEdit, infoPesan.key.participant, jid);
+                    continue;
+                }
+
                 if (cacheAntiSpam.has(idPesan)) continue;
                 cacheAntiSpam.set(idPesan, true);
 
                 let pushName = infoPesan.pushName;
                 if (!pushName) pushName = 'Kontak';
-                const jid = infoPesan.key.remoteJid;
-
-                const protoLangsung = infoPesan.message.protocolMessage;
-                let protoDalamEdit = null;
-                if (infoPesan.message.editedMessage) {
-                    if (infoPesan.message.editedMessage.message) {
-                        if (infoPesan.message.editedMessage.message.protocolMessage) {
-                            protoDalamEdit = infoPesan.message.editedMessage.message.protocolMessage;
-                        }
-                    }
-                }
-                
-                if (protoLangsung) { 
-                    await prosesProtokolPesan(protoLangsung, infoPesan.key.participant); 
-                    continue; 
-                } else if (protoDalamEdit) {
-                    await prosesProtokolPesan(protoDalamEdit, infoPesan.key.participant); 
-                    continue; 
-                }
 
                 if (jid === 'status@broadcast') {
                     let isMyOwn = false;
